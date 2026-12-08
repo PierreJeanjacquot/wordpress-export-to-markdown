@@ -13,7 +13,8 @@ export async function parseFilePromise() {
 	const allPostData = rssData.child('channel').children('item');
 
 	const postTypes = getPostTypes(allPostData);
-	const posts = collectPosts(allPostData, postTypes);
+	const attachmentsById = collectAttachmentsById(allPostData);
+	const posts = collectPosts(allPostData, postTypes, attachmentsById);
 
 	const images = [];
 	if (shared.config.saveImages === 'attached' || shared.config.saveImages === 'all') {
@@ -60,13 +61,13 @@ function getItemsOfType(allPostData, type) {
 	return allPostData.filter((item) => item.childValue('post_type') === type);
 }
 
-function collectPosts(allPostData, postTypes) {
+function collectPosts(allPostData, postTypes, attachmentsById) {
 	let allPosts = [];
 	postTypes.forEach((postType) => {
 		const postsForType = getItemsOfType(allPostData, postType)
 			.filter((postData) => postData.childValue('status') !== 'trash')
 			.filter((postData) => !(postType === 'page' && postData.childValue('post_name') === 'sample-page'))
-			.map((postData) => buildPost(postData));
+			.map((postData) => buildPost(postData, attachmentsById));
 
 		if (postsForType.length > 0) {
 			if (postType === 'post') {
@@ -84,13 +85,15 @@ function collectPosts(allPostData, postTypes) {
 	return allPosts;
 }
 
-function buildPost(data) {
+function buildPost(data, attachmentsById) {
+	const { content, galleryImageUrls } = expandGalleries(data.childValue('encoded'), attachmentsById);
+
 	return {
 		// full raw post data
 		data,
 
 		// body content converted to markdown
-		content: translator.getPostContent(data.childValue('encoded')),
+		content: translator.getPostContent(content),
 
 		// particularly useful values for all sorts of things
 		type: data.childValue('post_type'),
@@ -100,10 +103,60 @@ function buildPost(data) {
 		date: getPostDate(data),
 		coverImageId: getPostMetaValue(data, '_thumbnail_id'),
 
-		// these are possibly set later in mergeImagesIntoPosts()
-		coverImage: undefined,
-		imageUrls: []
+		// gallery images are known now, others are possibly added later in mergeImagesIntoPosts()
+		imageUrls: shared.config.saveImages === 'none' ? [] : galleryImageUrls,
+
+		// possibly set later in mergeImagesIntoPosts()
+		coverImage: undefined
 	};
+}
+
+function collectAttachmentsById(allPostData) {
+	const attachmentsById = new Map();
+	getItemsOfType(allPostData, 'attachment').forEach((attachment) => {
+		const url = attachment.optionalChildValue('attachment_url');
+		if (isImageUrl(url)) {
+			attachmentsById.set(attachment.childValue('post_id'), {
+				url,
+				// WordPress uses the attachment title as default alt text when inserting an image
+				title: attachment.optionalChildValue('title') ?? ''
+			});
+		}
+	});
+	return attachmentsById;
+}
+
+// replace [gallery ids="1,2,3"] shortcodes with <img> tags, since the shortcode
+// only references attachment ids that are otherwise lost during conversion
+function expandGalleries(content, attachmentsById) {
+	const galleryImageUrls = new Set();
+	content = content.replace(/\[gallery\b([^\]]*)\]/g, (shortcode, attributes) => {
+		const idsMatch = attributes.match(/\bids=["']?([\d,\s]+)/);
+		if (!idsMatch) {
+			console.log(chalk.red('✗') + ` Gallery without ids left as is: ${shortcode}`);
+			return shortcode;
+		}
+
+		const imgs = idsMatch[1].split(',').map((id) => id.trim()).filter(Boolean).map((id) => {
+			const attachment = attachmentsById.get(id);
+			if (!attachment) {
+				console.log(chalk.red('✗') + ` Gallery image ${id} not found in export (or not an image).`);
+				return '';
+			}
+			const { url, title } = attachment;
+			galleryImageUrls.add(url);
+			const src = shared.config.saveImages === 'none' ? url : 'images/' + shared.getFilenameFromUrl(url);
+			return `<img src="${src}" alt="${escapeHtmlAttribute(title)}">`;
+		});
+
+		// images are kept together in one paragraph
+		return '\n\n' + imgs.filter(Boolean).join('') + '\n\n';
+	});
+	return { content, galleryImageUrls: [...galleryImageUrls] };
+}
+
+function escapeHtmlAttribute(value) {
+	return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 }
 
 function getPostDate(data) {
@@ -121,8 +174,7 @@ function collectAttachedImages(allPostData) {
 	const images = getItemsOfType(allPostData, 'attachment')
 		// filter to certain image file types
 		.filter((attachment) => {
-			const url = attachment.childValue('attachment_url');
-			return url && (/\.(gif|jpe?g|png|webp)(\?|$)/i).test(url);
+			return isImageUrl(attachment.childValue('attachment_url'));
 		})
 		.map((attachment) => ({
 			id: attachment.childValue('post_id'),
@@ -213,6 +265,10 @@ function prioritizePostType(postTypes, postType) {
 		postTypes.splice(index, 1);
 		postTypes.unshift(postType);
 	}
+}
+
+function isImageUrl(url) {
+	return Boolean(url) && (/\.(gif|jpe?g|png|webp)(\?|$)/i).test(url);
 }
 
 function isAbsoluteUrl(url) {
